@@ -1,6 +1,6 @@
 """
-네이버 예약 자동화 스크립트
-- 네이버 서버 시간 기준으로 월요일 오전 9시에 예약 페이지를 열고
+네이버 예약 자동화 스크립트 — 마일스톤소아청소년과
+- 네이버 서버 시간 기준으로 일요일 오전 9시에 예약 페이지를 열고
 - 빈 슬롯이 생기면 자동으로 클릭 시도
 """
 
@@ -9,22 +9,24 @@ import urllib.request
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 
-BOOKING_URL = "https://booking.naver.com/booking/13/bizes/1432168"
+BOOKING_URL = "https://booking.naver.com/booking/13/bizes/635057"
 KST = timezone(timedelta(hours=9))
 
-# 추가 정보 입력값
 CHILD_NAME = "신서하"
-MOM_BIRTHDAY = "871019"
-DAD_BIRTHDAY = "871101"
 
-# 목표 시간: 월요일 09:00:00 KST
-TARGET_TIME = datetime(2026, 4, 28, 9, 0, 0, tzinfo=KST)
-
-# 예약 오픈 전 미리 로드할 시간(초)
+RETRY_INTERVAL = 0.3
 PRELOAD_SECONDS = 10
 
-# 슬롯 없을 때 재시도 간격(초)
-RETRY_INTERVAL = 0.3
+
+def next_sunday_9am() -> datetime:
+    today = datetime.now(tz=KST)
+    days_until_sunday = (6 - today.weekday()) % 7
+    if days_until_sunday == 0 and today.hour >= 9:
+        days_until_sunday = 7
+    return today.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=days_until_sunday)
+
+
+TARGET_TIME = next_sunday_9am()
 
 
 def get_server_time_offset() -> float:
@@ -55,7 +57,6 @@ def get_server_time_offset() -> float:
 
 
 def now_server_synced(offset: float) -> datetime:
-    """서버 시간 기준 현재 시각 반환."""
     return datetime.now(tz=KST) + timedelta(seconds=offset)
 
 
@@ -67,7 +68,6 @@ async def wait_until(target: datetime, offset: float):
         print(f"[대기] 예약 오픈까지 {remaining:.0f}초 남음 ({target.strftime('%H:%M:%S')} KST 서버 기준)")
         await asyncio.sleep(remaining - PRELOAD_SECONDS - 5)
 
-    # 마지막 카운트다운 (0.05초 간격)
     remaining = (target - now_server_synced(offset)).total_seconds()
     while remaining > 0:
         print(f"  → {remaining:.3f}초 후 예약 시작...", end="\r")
@@ -76,12 +76,14 @@ async def wait_until(target: datetime, offset: float):
     print("\n[시작] 9시 정각! 페이지 새로고침 중...")
 
 
-async def try_click_available_slot(page, test: bool = False) -> bool:
-    """예약하기 링크를 클릭. test=True면 두상 교정, False면 영유아 검진(토요일)."""
-    keyword = '두상' if test else '토요일'
+async def try_click_available_slot(page, impo: bool = False) -> bool:
+    """'국가 영유아 검진' 예약하기 링크를 클릭.
+    impo=True: 예약 불가 상태의 링크(모든 태그)도 포함해 검색."""
+    css = '[class*="link_desc_box"]' if impo else 'a[class*="link_desc_box"]'
+    keyword = '예약 불가' if impo else '국가 영유아 검진'
     selector = await page.evaluate(f"""
         () => {{
-            const links = Array.from(document.querySelectorAll('a[class*="link_desc_box"]'));
+            const links = Array.from(document.querySelectorAll('{css}'));
             if (!links.length) return null;
             const target = links.find(l => l.innerText.includes('{keyword}'));
             if (target) return links.indexOf(target);
@@ -92,7 +94,7 @@ async def try_click_available_slot(page, test: bool = False) -> bool:
         print("[실패] 링크를 찾지 못함")
         return False
     try:
-        links = await page.query_selector_all('a[class*="link_desc_box"]')
+        links = await page.query_selector_all(css)
         await links[selector].click()
         print(f"[클릭] 예약 링크 클릭 완료! (index {selector})")
         return True
@@ -101,7 +103,7 @@ async def try_click_available_slot(page, test: bool = False) -> bool:
         return False
 
 
-async def fill_booking_form(page) -> bool:
+async def fill_booking_form(page, skip_confirm: bool = False) -> bool:
     """추가 정보 폼 자동 입력."""
     try:
         await page.wait_for_selector('button.select_btn', timeout=5000)
@@ -109,12 +111,10 @@ async def fill_booking_form(page) -> bool:
         print("[폼] 폼 렌더링 타임아웃")
         return False
 
-    # 드롭다운: button.select_btn 클릭 → 열린 옵션에서 동의/확인 클릭
     select_btns = await page.query_selector_all('button.select_btn')
     for btn in select_btns:
         await btn.click()
         await asyncio.sleep(0.3)
-        # 열린 옵션 목록에서 동의/확인/예 찾아 클릭 (button.select_item)
         clicked = await btn.evaluate("""
             el => {
                 const container = el.closest('.form_select');
@@ -122,7 +122,7 @@ async def fill_booking_form(page) -> bool:
                 const options = Array.from(container.querySelectorAll('button.select_item'));
                 const match = options.find(b => {
                     const t = b.innerText.trim();
-                    return t === '동의' || t === '확인' || t === '예';
+                    return t.startsWith('동의') || t === '확인' || t === '예';
                 });
                 if (match) { match.click(); return match.innerText.trim(); }
                 return null;
@@ -134,20 +134,16 @@ async def fill_booking_form(page) -> bool:
             print("[폼] 드롭다운 옵션을 찾지 못함")
         await asyncio.sleep(0.2)
 
-    # 텍스트 입력 (textarea 순서: 0=아이이름, 1=부모생일)
     textareas = await page.query_selector_all('textarea')
     if len(textareas) >= 1:
         await textareas[0].click()
         await textareas[0].fill(CHILD_NAME)
         print(f"[폼] 아이 이름 입력: {CHILD_NAME}")
-    if len(textareas) >= 2:
-        birthday_text = f"아빠({DAD_BIRTHDAY}) 엄마({MOM_BIRTHDAY})"
-        await textareas[1].click()
-        await textareas[1].fill(birthday_text)
-        print(f"[폼] 부모 생일 입력: {birthday_text}")
 
-    # 최종 예약 버튼 클릭
     await asyncio.sleep(0.3)
+    if skip_confirm:
+        print("[테스트] '동의하고 예약하기' 생략 (--test-impo 모드)")
+        return True
     try:
         await page.click('button:has-text("동의하고 예약하기")')
         confirmed = True
@@ -161,21 +157,18 @@ async def fill_booking_form(page) -> bool:
 
 
 async def select_date_and_time(page, test: bool = False, log: bool = False) -> bool:
-    """달력에서 날짜/시간 선택 → (test면 두상 교정 체크박스) → 다음단계 클릭.
+    """달력에서 날짜/시간 선택 → 다음단계 클릭.
     test=False: 가장 빠른 토요일 / test=True: 가장 빠른 날짜"""
 
-    # 1단계: 달력 렌더링 대기
     try:
         await page.wait_for_selector('td', timeout=5000)
     except Exception:
         print("[달력] 달력 렌더링 타임아웃")
         return False
 
-    # 2단계: 가능한 날짜 찾기 — 없으면 '>' 눌러 다음 달로 (최대 6달)
     date_result = {'ok': False}
     for month_try in range(6):
         if test:
-            # --test: 가장 빠른 예약 가능 날짜
             date_result = await page.evaluate("""
                 () => {
                     const dates = Array.from(document.querySelectorAll('[class*="calendar_date"]'))
@@ -188,7 +181,6 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
                 }
             """)
         else:
-            # 실전: 가장 빠른 토요일 (7번째 열, index 6)
             date_result = await page.evaluate("""
                 () => {
                     const dates = Array.from(document.querySelectorAll('[class*="calendar_date"]'))
@@ -207,7 +199,6 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
             """)
         if date_result['ok']:
             break
-        # 이번 달 날짜 현황 로그 (테스트 모드만)
         if log:
             month_info = await page.evaluate("""
                 () => {
@@ -231,7 +222,6 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
             unavail_str = ', '.join(f"{d['date']}일({d['cls']})" for d in unavail_items[:10])
             print(f"[달력] {month_info['month']}: 예약가능 {len(month_info['available'])}일 / 불가 {len(unavail_items)}일"
                   + (f" ({unavail_str})" if unavail_str else ""))
-        # 이번 달에 가능한 날짜 없음 → '>' 버튼 클릭
         next_clicked = await page.evaluate("""
             () => {
                 const btn = document.querySelector('[data-click-code="calendar.nextmonth"]');
@@ -250,7 +240,6 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
         return False
     print(f"[달력] {date_result['date']}일 클릭!")
 
-    # 3단계: 시간 슬롯 렌더링 대기 후 첫 번째 시간 클릭
     await asyncio.sleep(0.5)
     if log:
         all_time_slots = await page.evaluate("""
@@ -263,8 +252,8 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
         print(f"[시간] 예약가능: {', '.join(available_times) if available_times else '없음'}")
         if unavailable_times:
             print(f"[시간] 예약불가: {', '.join(unavailable_times[:15])}")
+
     slots = await page.query_selector_all('button.btn_time, a.btn_time, li.btn_time')
-    # className이 정확히 'btn_time'인 것만
     time_result = None
     for slot in slots:
         cls = await slot.evaluate('el => el.className.trim()')
@@ -278,22 +267,6 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
         return False
     print(f"[시간] {time_result} 선택!")
 
-    # 4단계: 두상 교정 체크박스 선택 (--test 모드만)
-    if test:
-        await asyncio.sleep(0.3)
-        try:
-            icon = await page.query_selector(
-                '[data-click-code="options.checkbookingcount0"] ~ span.ico_check'
-            )
-            if not icon:
-                icon = await page.query_selector('[data-click-code="options.checkbookingcount0"]')
-                icon = await icon.evaluate_handle('el => el.closest(".checkbox_icon")')
-            await icon.click()
-            print("[체크] 두상 교정 체크박스 클릭!")
-        except Exception as e:
-            print(f"[체크] 클릭 실패: {e}")
-
-    # 5단계: 다음단계 버튼 클릭
     await asyncio.sleep(0.8)
     btn = await page.query_selector('button.NextButton__btn_next__kfLFW')
     if not btn:
@@ -310,7 +283,7 @@ async def select_date_and_time(page, test: bool = False, log: bool = False) -> b
         return False
 
 
-async def main(test: bool = False, test_infant: bool = False, target_time: datetime = None):
+async def main(test_impo: bool = False, target_time: datetime = None):
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -320,57 +293,46 @@ async def main(test: bool = False, test_infant: bool = False, target_time: datet
         print("  playwright install chromium")
         return
 
-    if test:
+    if test_impo:
         print("=" * 40)
-        print("  테스트 모드 (두상 교정): 대기 없이 즉시 시작")
-        print("=" * 40)
-    elif test_infant:
-        print("=" * 40)
-        print("  테스트 모드 (영유아 검진): 5초 후 즉시 시작")
+        print("  테스트 모드 (--test-impo): 예약불가 링크 클릭, 최종 확인 생략")
         print("=" * 40)
     elif target_time:
         print("=" * 40)
         print(f"  시간 지정 테스트: {target_time.strftime('%H:%M:%S')} KST에 예약 시작")
         print("=" * 40)
+    else:
+        print("=" * 40)
+        print(f"  실전 모드: {TARGET_TIME.strftime('%Y-%m-%d %H:%M:%S')} KST (일요일 9시)")
+        print("=" * 40)
 
-    # 서버 시간 오프셋 측정
     offset = get_server_time_offset()
 
     async with async_playwright() as p:
         browser = await p.chromium.launch_persistent_context(
-            user_data_dir=r"C:\Users\shin2\Documents\My Projects\naver_booking\naver_chrome_profile",
+            user_data_dir=r"C:\Users\shin2\Documents\My Projects\naver_booking_milestone\naver_chrome_profile",
             headless=False,
             no_viewport=True,
         )
 
         page = await browser.new_page()
 
-        # --- 1단계: 예약 페이지 미리 열기 ---
         print(f"\n[준비] 예약 페이지 로딩: {BOOKING_URL}")
         await page.goto(BOOKING_URL, wait_until="domcontentloaded")
         print("[준비] 페이지 로드 완료.\n")
 
-        if test_infant:
-            # 로그인 확인용 5초 대기
-            for i in range(5, 0, -1):
-                print(f"  로그인 확인 후 {i}초 뒤 시작...", end="\r")
-                await asyncio.sleep(1)
-            print("\n[시작] 영유아 검진 테스트 시작!")
-        elif target_time:
+        if target_time:
             for i in range(5, 0, -1):
                 print(f"  로그인 확인 후 {i}초 뒤 대기 시작...", end="\r")
                 await asyncio.sleep(1)
             print(f"\n[대기] {target_time.strftime('%H:%M:%S')} KST까지 대기 중...")
             await wait_until(target_time, offset)
-        elif not test:
+        elif not test_impo:
             print("네이버 로그인이 안 되어 있으면 지금 로그인하세요!")
-            # --- 2단계: 서버 시간 기준 9시까지 대기 ---
             await wait_until(TARGET_TIME, offset)
 
-        # test_infant는 실전 로직(토요일) 사용, test 플래그만 False로
-        use_test_mode = test  # 두상 교정 여부
+        is_test = test_impo or bool(target_time)
 
-        # --- 3단계: 새로고침 + 슬롯 자동 클릭 시도 ---
         attempt = 0
         while True:
             attempt += 1
@@ -380,24 +342,25 @@ async def main(test: bool = False, test_infant: bool = False, target_time: datet
             except Exception:
                 pass
 
-            # SPA 렌더링 완료 대기
+            link_css = '[class*="link_desc_box"]' if test_impo else 'a[class*="link_desc_box"]'
             try:
-                await page.wait_for_selector('a[class*="link_desc_box"]', timeout=5000)
+                await page.wait_for_selector(link_css, timeout=5000)
             except Exception:
                 print("[대기] 링크 렌더링 타임아웃, 그냥 시도...")
 
-            clicked = await try_click_available_slot(page, test=use_test_mode)
+            clicked = await try_click_available_slot(page, impo=test_impo)
             if clicked:
                 await asyncio.sleep(1)
-                date_ok = await select_date_and_time(page, test=use_test_mode, log=test or test_infant or bool(target_time))
+                # impo/test-time 모드: 가장 빠른 날짜 / 실전: 가장 빠른 토요일
+                date_ok = await select_date_and_time(page, test=is_test, log=is_test)
                 if date_ok:
-                    await fill_booking_form(page)
+                    await fill_booking_form(page, skip_confirm=test_impo)
                 else:
                     print("[주의] 날짜/시간 자동 선택 실패 — 수동으로 진행하세요.")
                 await asyncio.sleep(120)
                 break
 
-            if test or test_infant or target_time:
+            if is_test:
                 print("[테스트] 클릭 실패 — 셀렉터가 맞지 않습니다.")
                 await asyncio.sleep(30)
                 break
@@ -415,8 +378,7 @@ async def main(test: bool = False, test_infant: bool = False, target_time: datet
 
 if __name__ == "__main__":
     import sys
-    TEST_MODE = "--test" in sys.argv
-    TEST_INFANT_MODE = "--test-infant" in sys.argv
+    TEST_IMPO_MODE = "--test-impo" in sys.argv
 
     TARGET_TIME_CUSTOM = None
     if "--test-time" in sys.argv:
@@ -435,4 +397,4 @@ if __name__ == "__main__":
             print("[오류] --test-time 뒤에 시간을 입력하세요  (예: --test-time 09:00:30)")
             sys.exit(1)
 
-    asyncio.run(main(test=TEST_MODE, test_infant=TEST_INFANT_MODE, target_time=TARGET_TIME_CUSTOM))
+    asyncio.run(main(test_impo=TEST_IMPO_MODE, target_time=TARGET_TIME_CUSTOM))
